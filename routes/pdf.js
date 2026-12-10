@@ -243,6 +243,15 @@ async function deleteStoredFile(file, resourceType) {
   }
 }
 
+function getStoredFileKey(file, resourceType = 'image') {
+  if (!file) return null;
+  const provider = objectStorage.getProvider(file);
+  const key = provider === 'r2'
+    ? objectStorage.getStorageKey(file)
+    : file.publicId || file.public_id || getPublicIdFromUrl(file.url, resourceType);
+  return key ? `${provider}:${key}` : null;
+}
+
 function normalizarNumero(valor) {
   const num = Number(valor);
 
@@ -1268,11 +1277,7 @@ router.get(
           }
 
           actaImageResults.push({
-            referenceKey:
-              reference.storageKey ||
-              reference.publicId ||
-              reference.url ||
-              null,
+            referenceKey: getStoredFileKey(reference),
             ok: result.ok
           });
         }
@@ -1329,13 +1334,17 @@ router.get(
 
         const store = actasEnMemoria[sesionId];
         if (store) {
-          if (actaDeleted && actaFile) store.acta = null;
+          // Solo retira las referencias incluidas en este informe. Un acta
+          // reemplazada o una página nueva pueden haberse subido mientras se generaba.
+          if (actaDeleted && actaFile &&
+              getStoredFileKey(store.acta, 'raw') === getStoredFileKey(actaFile, 'raw')) {
+            store.acta = null;
+          }
           store.imagenes = store.imagenes.filter((image) =>
-            actaImageResults.some(
+            !actaImageResults.some(
               (result) =>
-                !result.ok &&
-                result.referenceKey ===
-                  (image.storageKey || image.public_id || image.publicId || image.url)
+                result.ok &&
+                result.referenceKey === getStoredFileKey(image)
             )
           );
 
@@ -1589,6 +1598,12 @@ router.get(
               );
             }
 
+            if (previas.length !== posteriores.length) {
+              throw new Error(
+                'Hay evidencias sin pareja previa/posterior; se conservan todos los archivos para completar la sesión.'
+              );
+            }
+
             const pares = [];
 
             const minLength =
@@ -1642,7 +1657,7 @@ router.get(
       await cargarActaEnMemoria(sesionId);
 
       const store = actasEnMemoria[sesionId];
-      const actaFile = store?.acta || (
+      const actaFile = store?.acta ? { ...store.acta } : (
         store?.url
           ? {
               url: store.url,
@@ -1655,7 +1670,7 @@ router.get(
 
       const actaImgsArray =
         Array.isArray(store?.imagenes)
-          ? store.imagenes
+          ? store.imagenes.map((imagen) => ({ ...imagen }))
           : [];
 
       let hadActaPdf = false;

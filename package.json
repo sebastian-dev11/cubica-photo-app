@@ -6,7 +6,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node app.js"
+    "start": "node app.js",
+    "limpiar": "node scripts/limpiarAlmacenamiento.js",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",

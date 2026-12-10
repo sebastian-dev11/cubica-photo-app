@@ -1,13 +1,14 @@
 const path = require('path');
 const axios = require('axios');
 const sharp = require('sharp');
-const cloudinary = require('./cloudinary');
 const {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
-  DeleteObjectCommand
+  DeleteObjectCommand,
+  ListObjectsV2Command,
+  DeleteObjectsCommand
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { esUrlCloudinarySegura } = require('./validaciones');
@@ -17,6 +18,11 @@ const MAX_IMAGE_PIXELS = 120_000_000;
 
 let cachedS3Client = null;
 let cachedS3Config = '';
+
+// R2 no necesita credenciales de Cloudinary. Se cargan solo al usar ese proveedor.
+function getCloudinary() {
+  return require('./cloudinary');
+}
 
 function getStorageProvider() {
   const provider = String(process.env.STORAGE_PROVIDER || 'cloudinary')
@@ -182,7 +188,7 @@ function buildStoredUrl(provider, key, cloudinaryUrl = '') {
 
 function cloudinaryUpload(buffer, options) {
   return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
+    const stream = getCloudinary().uploader.upload_stream(options, (error, result) => {
       if (error) return reject(error);
       return resolve(result);
     });
@@ -381,7 +387,7 @@ async function objectExists(file) {
       const resourceType = file.resourceType || 'raw';
 
       try {
-        await cloudinary.api.resource(publicId, { resource_type: resourceType });
+        await getCloudinary().api.resource(publicId, { resource_type: resourceType });
         return true;
       } catch {
         return esUrlCloudinarySegura(file?.url || '');
@@ -434,7 +440,7 @@ async function deleteObject(file, {
 
     if (!id) return false;
 
-    const result = await cloudinary.uploader.destroy(id, {
+    const result = await getCloudinary().uploader.destroy(id, {
       resource_type: resourceType,
       invalidate: true
     });
@@ -443,6 +449,155 @@ async function deleteObject(file, {
   }
 
   return false;
+}
+
+async function listObjects({ provider = getStorageProvider() } = {}) {
+  if (provider === 'r2') {
+    const { client, bucket } = getS3Client();
+    const files = [];
+    let continuationToken;
+
+    do {
+      const response = await client.send(new ListObjectsV2Command({
+        Bucket: bucket,
+        MaxKeys: 1000,
+        ContinuationToken: continuationToken
+      }));
+
+      for (const object of response.Contents || []) {
+        if (!object.Key) continue;
+        files.push({
+          storageProvider: 'r2',
+          storageKey: object.Key,
+          publicId: object.Key,
+          bytes: Number(object.Size || 0),
+          lastModified: object.LastModified || null
+        });
+      }
+
+      const next = response.NextContinuationToken;
+      if (response.IsTruncated && (!next || next === continuationToken)) {
+        throw new Error('R2 devolvió una página incompleta sin un cursor válido.');
+      }
+      continuationToken = response.IsTruncated ? next : undefined;
+    } while (continuationToken);
+
+    return files;
+  }
+
+  if (provider !== 'cloudinary') {
+    throw new Error('Proveedor de almacenamiento no válido.');
+  }
+
+  const pages = await Promise.all(['image', 'raw'].map(async (resourceType) => {
+    const files = [];
+    let cursor;
+
+    do {
+      const response = await getCloudinary().api.resources({
+        resource_type: resourceType,
+        type: 'upload',
+        max_results: 500,
+        next_cursor: cursor
+      });
+
+      for (const resource of response.resources || []) {
+        // La versión cambia cuando un recurso se sobrescribe.
+        const timestamp = Math.max(
+          Date.parse(resource.created_at) || 0,
+          Number(resource.version || 0) * 1000
+        );
+        files.push({
+          storageProvider: 'cloudinary',
+          storageKey: '',
+          publicId: resource.public_id,
+          resourceType,
+          bytes: Number(resource.bytes || 0),
+          lastModified: timestamp ? new Date(timestamp).toISOString() : null
+        });
+      }
+
+      if (response.next_cursor && response.next_cursor === cursor) {
+        throw new Error('Cloudinary devolvió un cursor repetido.');
+      }
+      cursor = response.next_cursor;
+    } while (cursor);
+
+    return files;
+  }));
+
+  return pages.flat();
+}
+
+// Cada resultado se confirma individualmente: una respuesta HTTP exitosa puede
+// contener errores parciales, tanto en R2 como en Cloudinary.
+async function deleteObjects(files, { provider = getStorageProvider() } = {}) {
+  if (!['r2', 'cloudinary'].includes(provider)) {
+    throw new Error('Proveedor de almacenamiento no válido.');
+  }
+  if (files.some((file) =>
+    getProvider(file) !== provider ||
+    !(provider === 'r2' ? file.storageKey : file.publicId) ||
+    (provider === 'cloudinary' && !['image', 'raw'].includes(file.resourceType))
+  )) {
+    throw new Error('Referencias inválidas o de otro proveedor en el lote.');
+  }
+
+  const results = [];
+  const groups = provider === 'r2'
+    ? [files]
+    : ['image', 'raw'].map((type) => files.filter((file) => file.resourceType === type));
+  const batchSize = provider === 'r2' ? 1000 : 100;
+
+  for (const group of groups) {
+    for (let i = 0; i < group.length; i += batchSize) {
+      const batch = group.slice(i, i + batchSize);
+      try {
+        if (provider === 'r2') {
+          const { client, bucket } = getS3Client();
+          const response = await client.send(new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: {
+              Objects: batch.map((file) => ({ Key: file.storageKey })),
+              Quiet: false
+            }
+          }));
+          const deleted = new Set((response.Deleted || []).map((item) => item.Key));
+          const errors = new Map((response.Errors || []).map((item) => [
+            item.Key, item.Message || item.Code || 'Error de R2'
+          ]));
+          for (const file of batch) {
+            const ok = deleted.has(file.storageKey) && !errors.has(file.storageKey);
+            results.push({
+              ...file,
+              ok,
+              error: ok ? null : errors.get(file.storageKey) || 'R2 no confirmó la eliminación'
+            });
+          }
+        } else {
+          const response = await getCloudinary().api.delete_resources(
+            batch.map((file) => file.publicId),
+            { resource_type: batch[0].resourceType, type: 'upload', invalidate: true }
+          );
+          for (const file of batch) {
+            const status = response.deleted?.[file.publicId];
+            const ok = status === 'deleted' || status === 'not_found';
+            results.push({
+              ...file,
+              ok,
+              error: ok ? null : `Cloudinary no confirmó la eliminación: ${status || 'sin respuesta'}`
+            });
+          }
+        }
+      } catch (error) {
+        results.push(...batch.map((file) => ({
+          ...file, ok: false, error: error.message || String(error)
+        })));
+      }
+    }
+  }
+
+  return results;
 }
 
 function createObjectKey(prefix, filename) {
@@ -462,6 +617,7 @@ module.exports = {
   buildStoredUrl,
   createObjectKey,
   deleteObject,
+  deleteObjects,
   downloadBuffer,
   getOptimizedImageBuffer,
   getProvider,
@@ -469,6 +625,7 @@ module.exports = {
   getSignedReadUrl,
   getStorageKey,
   getStorageProvider,
+  listObjects,
   objectExists,
   uploadBuffer
 };

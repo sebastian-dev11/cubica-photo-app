@@ -7,7 +7,7 @@ node_modules/
 .env.development.local
 .env.test.local
 .env.production.local
-.env.example
+!.env.example
 
 # Archivos de compilación
 build/
@@ -37,3 +37,4 @@ uploads/*
 
 # Reportes locales de limpieza (pueden contener identificadores de archivos)
 limpieza-cloudinary-*.json
+limpieza-almacenamiento-*.json

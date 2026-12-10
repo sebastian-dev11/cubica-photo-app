@@ -352,7 +352,43 @@ R2_SIGNED_URL_TTL_SECONDS=86400
 
 Los archivos existentes no se migran automáticamente: se siguen leyendo desde Cloudinary. Las subidas nuevas usan el proveedor indicado en `STORAGE_PROVIDER`.
 
-Configura en R2 una regla de ciclo de vida para borrar objetos abandonados bajo `evidencias/` y `actas/` después del plazo de retención que definas. No apliques esa regla al prefijo `informes/`, que contiene los PDFs finales.
+La aplicación elimina fotos y actas de R2 o Cloudinary solo después de guardar el informe final en la nube y en MongoDB. Si falta una pareja previa/posterior o falla el procesamiento/guardado, conserva los originales para reintentar. Si un borrado falla, hace hasta tres intentos y conserva su referencia en MongoDB. Las páginas y actas nuevas subidas durante la generación no se retiran del registro.
+
+### Limpieza manual de huérfanos (Cloudflare R2 y Cloudinary)
+
+Por defecto **solo simula** usando `STORAGE_PROVIDER`. Para revisar ambos proveedores:
+
+```bash
+npm run limpiar -- --proveedor=todos
+# O solo uno:
+npm run limpiar -- --proveedor=r2
+npm run limpiar -- --proveedor=cloudinary
+```
+
+Revisa el archivo `limpieza-almacenamiento-*.json` antes de ejecutar una eliminación:
+
+```bash
+npm run limpiar -- --proveedor=r2 --ejecutar --confirmar=ELIMINAR
+```
+
+- Solo considera objetos **sin referencias** bajo `evidencias/` y `actas/`, con al menos 24 horas desde su última modificación. Ajusta `STORAGE_CLEANUP_MIN_AGE_HOURS` o `--min-antiguedad-horas=48` (mínimo: 1 hora). Una fecha desconocida impide el borrado.
+- Nunca elimina objetos bajo `informes/`, ni recursos fuera de los prefijos temporales. Protege PDFs y fuentes referenciados por informes, versiones/snapshots, imágenes pendientes y actas pendientes.
+- Conserva los logos conocidos. Puedes añadir IDs de Cloudinary a `CLOUDINARY_PROTECTED_PUBLIC_IDS` y claves exactas de R2 a `R2_PROTECTED_KEYS`, separados por comas.
+- **No modifica MongoDB ni borra el historial de versiones.** A diferencia del script anterior, no vacía las referencias de todos los informes.
+- Si MongoDB no se puede consultar o hay referencias no reconocibles, cancela la eliminación. Sin informes exige además `--permitir-sin-informes`.
+- Reconsulta las referencias antes de borrar y reporta los errores de cada objeto. Un fallo parcial devuelve código de salida 1, aunque otros objetos se hayan eliminado; consulta el reporte antes de reintentar.
+- Ejecuta la limpieza en una ventana sin subidas ni ediciones: la consulta de MongoDB y el borrado en la nube no forman una transacción.
+- R2 requiere permisos de listado, lectura y eliminación en el bucket. Cloudinary solo necesita sus credenciales cuando se selecciona ese proveedor o se accede a archivos heredados. `--proveedor=todos` requiere ambos.
+
+`node scripts/limpiarCloudinary.js` se mantiene como alias compatible; también admite `--proveedor=r2` y respeta `STORAGE_PROVIDER`.
+
+Una regla de ciclo de vida de R2 no consulta MongoDB: **puede borrar archivos de sesiones pendientes o fuentes persistentes**. Si configuras una como respaldo, define una retención acorde con tu operación; nunca la apliques a `informes/`. Para preservar referencias pendientes, usa el script.
+
+Pruebas locales (sin conexión a MongoDB ni borrados reales en la nube):
+
+```bash
+npm test
+```
 
 
 - Inicia el servidor:
