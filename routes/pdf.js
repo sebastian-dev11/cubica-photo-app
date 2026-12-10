@@ -1430,6 +1430,39 @@ router.get(
         );
       }
 
+      const previas = imagenes.filter((img) => img.tipo === 'previa');
+      const posteriores = imagenes.filter((img) => img.tipo === 'posterior');
+
+      if (
+        previas.length === 0 ||
+        posteriores.length === 0 ||
+        previas.length !== posteriores.length
+      ) {
+        const diferencia = Math.abs(previas.length - posteriores.length);
+        const seccionFaltante = previas.length < posteriores.length ? 'Previas' : 'Posteriores';
+        const seccionSobrante = previas.length < posteriores.length ? 'Posteriores' : 'Previas';
+        const correccion = diferencia > 0
+          ? `Agrega ${diferencia} foto${diferencia === 1 ? '' : 's'} en ${seccionFaltante} ` +
+            `o retira ${diferencia} de ${seccionSobrante} para igualar las cantidades.`
+          : 'Carga al menos una foto previa y una posterior.';
+        const error =
+          'No se puede generar el PDF porque debe haber la misma cantidad de fotos previas y posteriores. ' +
+          `Fotos previas: ${previas.length}. Fotos posteriores: ${posteriores.length}. ` +
+          `${correccion} No se ha generado ningún informe; tus fotos y el acta se conservan.`;
+
+        if (wantsJson) {
+          return res.status(422).json({
+            ok: false,
+            code: 'CANTIDAD_FOTOS_INVALIDA',
+            error,
+            previas: previas.length,
+            posteriores: posteriores.length
+          });
+        }
+
+        return res.status(422).send(error);
+      }
+
       await new Promise(
         async (
           resolve,
@@ -1580,41 +1613,11 @@ router.get(
             const firstPageTopY =
               doc.y;
 
-            const previas =
-              imagenes.filter(
-                (img) =>
-                  img.tipo === 'previa'
-              );
-
-            const posteriores =
-              imagenes.filter(
-                (img) =>
-                  img.tipo === 'posterior'
-              );
-
-            if (previas.length === 0 || posteriores.length === 0) {
-              throw new Error(
-                'La sesión debe incluir al menos una evidencia previa y una posterior para generar el informe.'
-              );
-            }
-
-            if (previas.length !== posteriores.length) {
-              throw new Error(
-                'Hay evidencias sin pareja previa/posterior; se conservan todos los archivos para completar la sesión.'
-              );
-            }
-
             const pares = [];
-
-            const minLength =
-              Math.min(
-                previas.length,
-                posteriores.length
-              );
 
             for (
               let i = 0;
-              i < minLength;
+              i < previas.length;
               i++
             ) {
               pares.push({

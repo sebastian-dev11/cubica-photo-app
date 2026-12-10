@@ -165,6 +165,22 @@ Proceso
 - Fusión con acta técnica (si existe).
 - Solo si todas las evidencias se procesan y el PDF se guarda: limpieza de archivos temporales y registros.
 
+Si las cantidades de fotos previas y posteriores son distintas (o falta uno de los tipos), la ruta responde **HTTP 422**, antes de descargar fotos o comenzar el PDF. No genera un informe ni elimina fotos o actas. La condición es que ambas cantidades sean iguales y haya al menos una foto de cada tipo, no que el total sea par.
+
+Con `?format=json` o `Accept: application/json`, el cliente recibe, por ejemplo:
+
+```json
+{
+  "ok": false,
+  "code": "CANTIDAD_FOTOS_INVALIDA",
+  "error": "No se puede generar el PDF porque debe haber la misma cantidad de fotos previas y posteriores. Fotos previas: 6. Fotos posteriores: 4. Agrega 2 fotos en Posteriores o retira 2 de Previas para igualar las cantidades. No se ha generado ningún informe; tus fotos y el acta se conservan.",
+  "previas": 6,
+  "posteriores": 4
+}
+```
+
+La interfaz debe mostrar el campo `error` y permitir corregir las fotos. Un 422 con este código es un rechazo de validación, no un resultado incierto: no debe iniciar consultas de resultado ni mostrar el mensaje genérico de error/404. La descarga directa sin JSON recibe el mismo mensaje como texto, también con estado 422.
+
 POST /acta/subir
 Sube una o varias fotos de acta **tal cual se cargan** (sin recorte ni filtros) y opcionalmente un PDF de acta. La referencia completa está en [docs/ESCANER_ACTAS.md](docs/ESCANER_ACTAS.md).
 Campos (form-data)

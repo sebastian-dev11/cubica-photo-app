@@ -38,6 +38,16 @@ function prepararRuta(proveedor = 'r2', opciones = {}) {
   if (opciones.evidenciaExtra) {
     evidencias.push(referencia(proveedor, `evidencias/${SESION}/extra`, { _id: 'extra', tipo: 'previa' }));
   }
+  if (opciones.cantidades) {
+    evidencias.length = 0;
+    for (const tipo of ['previa', 'posterior']) {
+      for (let i = 0; i < opciones.cantidades[tipo]; i++) {
+        evidencias.push(referencia(proveedor, `evidencias/${SESION}/${tipo}-${i}`, {
+          _id: `${tipo}-${i}`, tipo
+        }));
+      }
+    }
+  }
   const carpetas = new Set();
   const fsMock = {
     existsSync: (archivo) => estado.temporales.has(archivo) || carpetas.has(archivo),
@@ -148,9 +158,9 @@ function prepararRuta(proveedor = 'r2', opciones = {}) {
   });
   const handler = ruta.stack.find((layer) => layer.route?.path === '/generar/:sesionId').route.stack[0].handle;
   const req = {
-    params: { sesionId: SESION }, query: { format: 'json' },
+    params: { sesionId: SESION }, query: opciones.formatoDescarga ? {} : { format: 'json' },
     auth: { userId: 'usuario-1', sesionId: SESION },
-    get: () => 'application/json'
+    get: () => opciones.formatoDescarga ? 'application/pdf' : 'application/json'
   };
   const res = {
     statusCode: 200,
@@ -211,9 +221,76 @@ test('descargas fallidas de evidencias, páginas o acta inválida conservan todo
 test('las evidencias sin pareja no se descartan ni se eliminan al generar', async () => {
   const { ejecutar, estado, res } = prepararRuta('r2', { evidenciaExtra: true });
   await ejecutar();
-  assert.equal(res.statusCode, 500);
+  assert.equal(res.statusCode, 422);
+  assert.equal(res.body.code, 'CANTIDAD_FOTOS_INVALIDA');
+  assert.match(res.body.error, /Fotos previas: 2\. Fotos posteriores: 1\./);
+  assert.match(res.body.error, /Agrega 1 foto en Posteriores o retira 1 de Previas/);
   assert.equal(estado.borrados.length, 0);
   assert.equal(estado.evidencias.length, 3);
+  assert.equal(estado.optimizadas.length, 0);
+  assert.equal(estado.temporales.size, 0);
+  assert.ok(!estado.orden.includes('guardar'));
+});
+
+for (const cantidades of [
+  { previa: 6, posterior: 4 },
+  { previa: 4, posterior: 6 },
+  { previa: 1, posterior: 2 },
+  { previa: 2, posterior: 0 },
+  { previa: 0, posterior: 2 }
+]) {
+  test(`cantidades ${cantidades.previa}/${cantidades.posterior}: explica el desequilibrio sin iniciar el PDF`, async () => {
+    const { ejecutar, estado, res } = prepararRuta('r2', { cantidades });
+    await ejecutar();
+    const diferencia = Math.abs(cantidades.previa - cantidades.posterior);
+    const faltante = cantidades.previa < cantidades.posterior ? 'Previas' : 'Posteriores';
+    const sobrante = cantidades.previa < cantidades.posterior ? 'Posteriores' : 'Previas';
+    assert.equal(res.statusCode, 422);
+    assert.equal(res.body.ok, false);
+    assert.equal(res.body.code, 'CANTIDAD_FOTOS_INVALIDA');
+    assert.equal(res.body.previas, cantidades.previa);
+    assert.equal(res.body.posteriores, cantidades.posterior);
+    assert.ok(res.body.error.includes(`Fotos previas: ${cantidades.previa}. Fotos posteriores: ${cantidades.posterior}.`));
+    assert.ok(res.body.error.includes(`en ${faltante} o retira ${diferencia} de ${sobrante}`));
+    assert.match(res.body.error, /misma cantidad/);
+    assert.match(res.body.error, /No se ha generado ningún informe/);
+    assert.match(res.body.error, /tus fotos y el acta se conservan/);
+    assert.equal(estado.evidencias.length, cantidades.previa + cantidades.posterior);
+    assert.equal(estado.actasEnMemoria[SESION].imagenes.length, 1);
+    assert.ok(estado.actasEnMemoria[SESION].acta);
+    assert.equal(estado.borrados.length, 0);
+    assert.equal(estado.consultasBorrado.length, 0);
+    assert.equal(estado.guardadosActa, 0);
+    assert.equal(estado.actasRetiradas, 0);
+    assert.equal(estado.optimizadas.length, 0);
+    assert.equal(estado.temporales.size, 0);
+    assert.ok(!estado.orden.includes('guardar'));
+  });
+}
+
+test('la descarga directa también devuelve el motivo y las cantidades como texto', async () => {
+  const { ejecutar, estado, res } = prepararRuta('r2', {
+    cantidades: { previa: 6, posterior: 4 }, formatoDescarga: true
+  });
+  await ejecutar();
+  assert.equal(res.statusCode, 422);
+  assert.equal(typeof res.body, 'string');
+  assert.match(res.body, /Fotos previas: 6\. Fotos posteriores: 4\./);
+  assert.match(res.body, /Agrega 2 fotos en Posteriores o retira 2 de Previas/);
+  assert.equal(estado.borrados.length, 0);
+  assert.equal(estado.temporales.size, 0);
+});
+
+test('tres previas y tres posteriores sí generan el PDF: importa la igualdad, no la paridad', async () => {
+  const { ejecutar, estado, res } = prepararRuta('r2', {
+    cantidades: { previa: 3, posterior: 3 }
+  });
+  await ejecutar();
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.body.ok, true);
+  assert.equal(estado.evidencias.length, 0);
+  assert.equal(estado.borrados.length, 8);
+  assert.equal(estado.temporales.size, 0);
 });
 
 test('un borrado fallido reintenta tres veces y conserva solo sus referencias', async () => {
